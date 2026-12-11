@@ -3,7 +3,12 @@
 // State
 let entries = [];
 let editingIndex = null;
+let editingRoom = null;
+let editingCourseKey = null;
 let roomRowCounts = {};
+let undoStack = [];
+let redoStack = [];
+const MAX_HISTORY = 50;
 
 // Helper functions for room-specific row counts
 function loadRoomRowCounts() {
@@ -39,6 +44,12 @@ let pdfOrientation = "landscape";
 let pdfFontSizeHeading = 16;
 let pdfFontSizeValue = 14;
 let pdfLogoSize = 72;
+let pdfColWidth = 0;
+let pdfRowHeight = 28;
+let pdfMarginTB = 8;
+let pdfMarginLR = 12;
+let pdfColsPerPage = 0;
+let roomPageBreaks = {};
 let pageUniformColumns = {};
 let pdfHeaderAlign = "center";
 
@@ -56,7 +67,9 @@ const downloadPdfBtn = document.getElementById('downloadPdfBtn');
 const previewPdfBtn = document.getElementById('previewPdfBtn');
 const copyListBtn = document.getElementById('copyListBtn');
 
-// DOM Theme Toggle Elements
+// DOM Theme & History Elements
+const undoBtn = document.getElementById('undoBtn');
+const redoBtn = document.getElementById('redoBtn');
 const themeToggleBtn = document.getElementById('themeToggleBtn');
 const themeIcon = document.getElementById('themeIcon');
 
@@ -81,6 +94,11 @@ const repeatHeaderInput = document.getElementById('repeatHeaderInput');
 const pdfFontSizeHeadingInput = document.getElementById('pdfFontSizeHeadingInput');
 const pdfFontSizeValueInput = document.getElementById('pdfFontSizeValueInput');
 const pdfLogoSizeInput = document.getElementById('pdfLogoSizeInput');
+const pdfColWidthInput = document.getElementById('pdfColWidthInput');
+const pdfRowHeightInput = document.getElementById('pdfRowHeightInput');
+const pdfMarginTBInput = document.getElementById('pdfMarginTBInput');
+const pdfMarginLRInput = document.getElementById('pdfMarginLRInput');
+const pdfColsPerPageInput = document.getElementById('pdfColsPerPageInput');
 const pdfHeaderAlignInput = document.getElementById('pdfHeaderAlignInput');
 const exportJsonBtn = document.getElementById('exportJsonBtn');
 const importJsonBtn = document.getElementById('importJsonBtn');
@@ -129,6 +147,21 @@ function init() {
   pdfFontSizeHeading = parseInt(localStorage.getItem('pdfFontSizeHeading'), 10) || 16;
   pdfFontSizeValue = parseInt(localStorage.getItem('pdfFontSizeValue'), 10) || 14;
   pdfLogoSize = parseInt(localStorage.getItem('pdfLogoSize'), 10) || 72;
+  const storedColWidth = parseInt(localStorage.getItem('pdfColWidth'), 10);
+  pdfColWidth = !isNaN(storedColWidth) && storedColWidth >= 0 ? storedColWidth : 0;
+  const storedRowHeight = parseInt(localStorage.getItem('pdfRowHeight'), 10);
+  pdfRowHeight = !isNaN(storedRowHeight) && storedRowHeight >= 16 ? storedRowHeight : 28;
+  const storedMarginTB = parseInt(localStorage.getItem('pdfMarginTB'), 10);
+  pdfMarginTB = !isNaN(storedMarginTB) && storedMarginTB >= 0 ? storedMarginTB : 8;
+  const storedMarginLR = parseInt(localStorage.getItem('pdfMarginLR'), 10);
+  pdfMarginLR = !isNaN(storedMarginLR) && storedMarginLR >= 0 ? storedMarginLR : 12;
+  const storedColsPerPage = parseInt(localStorage.getItem('pdfColsPerPage'), 10);
+  pdfColsPerPage = !isNaN(storedColsPerPage) && storedColsPerPage >= 0 ? storedColsPerPage : 0;
+  try {
+    roomPageBreaks = JSON.parse(localStorage.getItem('roomPageBreaks')) || {};
+  } catch (e) {
+    roomPageBreaks = {};
+  }
   pdfHeaderAlign = localStorage.getItem('pdfHeaderAlign') || "center";
   try {
     pageUniformColumns = JSON.parse(localStorage.getItem('pageUniformColumns')) || {};
@@ -145,6 +178,11 @@ function init() {
   pdfFontSizeHeadingInput.value = pdfFontSizeHeading;
   pdfFontSizeValueInput.value = pdfFontSizeValue;
   pdfLogoSizeInput.value = pdfLogoSize;
+  pdfColWidthInput.value = pdfColWidth;
+  pdfRowHeightInput.value = pdfRowHeight;
+  pdfMarginTBInput.value = pdfMarginTB;
+  pdfMarginLRInput.value = pdfMarginLR;
+  pdfColsPerPageInput.value = pdfColsPerPage;
   pdfHeaderAlignInput.value = pdfHeaderAlign;
   
   if (pdfOrientation === 'portrait') {
@@ -157,13 +195,40 @@ function init() {
     fileNameLabel.textContent = "Logo image loaded";
   }
   
-  // Intercept Ctrl+P or Cmd+P to open interactive PDF Preview modal
+  // Intercept Ctrl+P / Ctrl+Z / Ctrl+Y (and Cmd equivalents)
   window.addEventListener('keydown', (e) => {
-    if ((e.ctrlKey || e.metaKey) && (e.key === 'p' || e.key === 'P')) {
+    if (!(e.ctrlKey || e.metaKey) || e.altKey) return;
+    const key = e.key.toLowerCase();
+    if (key === 'p') {
       e.preventDefault();
       showPDFPreview();
+      return;
+    }
+
+    // Allow native undo/redo when actively editing inline cells, settings inputs, or textareas
+    const target = e.target;
+    const isInlineOrSettingsInput = target && (
+      target.tagName === 'TEXTAREA' ||
+      (target.tagName === 'INPUT' && (target.classList.contains('edit-input') || target.classList.contains('meta-edit-input') || target.closest('.settings-panel') || target.closest('.preview-settings-bar')))
+    );
+    if (isInlineOrSettingsInput) return;
+
+    if (key === 'z' && !e.shiftKey) {
+      if (undoStack.length > 0) {
+        e.preventDefault();
+        undo();
+      }
+    } else if (key === 'y' || (key === 'z' && e.shiftKey)) {
+      if (redoStack.length > 0) {
+        e.preventDefault();
+        redo();
+      }
     }
   });
+
+  undoBtn.addEventListener('click', undo);
+  redoBtn.addEventListener('click', redo);
+  updateUndoRedoButtons();
   
   // Settings panel toggle
   settingsToggleBtn.addEventListener('click', () => {
@@ -309,6 +374,28 @@ function init() {
       showPDFPreview();
     }
   });
+
+  // Helper for numeric PDF layout inputs
+  function bindPdfNumericInput(inputEl, min, max, fallback, storageKey, setter) {
+    inputEl.addEventListener('change', (e) => {
+      let val = parseInt(e.target.value, 10);
+      if (isNaN(val)) val = fallback;
+      if (val < min) val = min;
+      if (val > max) val = max;
+      setter(val);
+      inputEl.value = val;
+      localStorage.setItem(storageKey, val);
+      if (previewModal.classList.contains('active')) {
+        showPDFPreview();
+      }
+    });
+  }
+
+  bindPdfNumericInput(pdfColWidthInput, 0, 400, 0, 'pdfColWidth', (v) => { pdfColWidth = v; });
+  bindPdfNumericInput(pdfRowHeightInput, 16, 80, 28, 'pdfRowHeight', (v) => { pdfRowHeight = v; });
+  bindPdfNumericInput(pdfMarginTBInput, 0, 40, 8, 'pdfMarginTB', (v) => { pdfMarginTB = v; });
+  bindPdfNumericInput(pdfMarginLRInput, 0, 40, 12, 'pdfMarginLR', (v) => { pdfMarginLR = v; });
+  bindPdfNumericInput(pdfColsPerPageInput, 0, 20, 0, 'pdfColsPerPage', (v) => { pdfColsPerPage = v; });
   
   pdfHeaderAlignInput.addEventListener('change', (e) => {
     pdfHeaderAlign = e.target.value;
@@ -431,12 +518,65 @@ function saveToStorage() {
   localStorage.setItem('roomEntries', JSON.stringify(entries));
 }
 
+function createStateSnapshot() {
+  return {
+    entries: JSON.parse(JSON.stringify(entries)),
+    roomRowCounts: JSON.parse(JSON.stringify(roomRowCounts))
+  };
+}
+
+function updateUndoRedoButtons() {
+  if (undoBtn) undoBtn.disabled = undoStack.length === 0;
+  if (redoBtn) redoBtn.disabled = redoStack.length === 0;
+}
+
+function pushHistory() {
+  undoStack.push(createStateSnapshot());
+  if (undoStack.length > MAX_HISTORY) {
+    undoStack.shift();
+  }
+  redoStack = [];
+  updateUndoRedoButtons();
+}
+
+function applyStateSnapshot(snapshot) {
+  entries = JSON.parse(JSON.stringify(snapshot.entries));
+  roomRowCounts = JSON.parse(JSON.stringify(snapshot.roomRowCounts));
+  editingIndex = null;
+  editingRoom = null;
+  editingCourseKey = null;
+  saveToStorage();
+  localStorage.setItem('roomRowCounts', JSON.stringify(roomRowCounts));
+  render();
+  updateUndoRedoButtons();
+}
+
+function undo() {
+  if (undoStack.length === 0) return;
+  redoStack.push(createStateSnapshot());
+  const prev = undoStack.pop();
+  applyStateSnapshot(prev);
+  showToast('Undone', 'success');
+}
+
+function redo() {
+  if (redoStack.length === 0) return;
+  undoStack.push(createStateSnapshot());
+  const next = redoStack.pop();
+  applyStateSnapshot(next);
+  showToast('Redone', 'success');
+}
+
 // Clear all entries with confirmation
 function clearAllEntries() {
+  if (entries.length === 0) return;
   if (window.confirm("Are you sure you want to clear all entries?")) {
+    pushHistory();
     entries = [];
     localStorage.removeItem('roomEntries');
     editingIndex = null;
+    editingRoom = null;
+    editingCourseKey = null;
     render();
   }
 }
@@ -464,6 +604,7 @@ function addEntry() {
   const studentId = items[0] || rawStudentId.toUpperCase().replace(/[^A-Z0-9]/g, '');
   
   // Push entry
+  pushHistory();
   entries.push({ room, time, course, subject, studentId });
   saveToStorage();
   
@@ -586,6 +727,7 @@ function handleDirectBulkInsert(items) {
   if (!items || items.length === 0) return;
 
   // Append all entries
+  pushHistory();
   items.forEach(studentId => {
     entries.push({ room, time, course, subject, studentId });
   });
@@ -642,6 +784,7 @@ function showToast(message, type = 'success') {
 
 // Delete an entry by its master index
 function deleteEntry(index) {
+  pushHistory();
   entries.splice(index, 1);
   saveToStorage();
   if (editingIndex === index) {
@@ -677,8 +820,12 @@ function editEntry(index) {
 function saveEdit(index) {
   const activeInput = document.querySelector(`.edit-input[data-index="${index}"]`);
   if (activeInput) {
-    entries[index].studentId = activeInput.value.trim().toUpperCase().replace(/[^A-Z0-9]/g, '');
-    saveToStorage();
+    const updatedId = activeInput.value.trim().toUpperCase().replace(/[^A-Z0-9]/g, '');
+    if (entries[index].studentId !== updatedId) {
+      pushHistory();
+      entries[index].studentId = updatedId;
+      saveToStorage();
+    }
   }
   editingIndex = null;
   render();
@@ -695,6 +842,7 @@ function insertEntryAfter(index) {
     studentId: ''
   };
   
+  pushHistory();
   entries.splice(index + 1, 0, newEntry);
   saveToStorage();
   
@@ -732,6 +880,76 @@ function formatDate(dateStr) {
     return `${parts[2]}-${parts[1]}-${parts[0]}`;
   }
   return dateStr;
+}
+
+function createMetaInput(value, placeholder, sanitizeRegex, onSave, onCancel) {
+  const input = document.createElement('input');
+  input.type = 'text';
+  input.className = 'meta-edit-input';
+  input.value = value;
+  input.placeholder = placeholder;
+  input.addEventListener('input', (e) => {
+    e.target.value = e.target.value.toUpperCase().replace(sanitizeRegex, '');
+  });
+  input.addEventListener('keydown', (e) => {
+    if (e.key === 'Enter') {
+      e.preventDefault();
+      onSave();
+    } else if (e.key === 'Escape') {
+      e.preventDefault();
+      onCancel();
+    }
+  });
+  return input;
+}
+
+function saveRoomEdit(oldRoom, newRoomRaw) {
+  const newRoom = newRoomRaw.trim().toUpperCase().replace(/[^A-Z 0-9-:]/g, '');
+  if (!newRoom) {
+    alert("Room number cannot be empty.");
+    return;
+  }
+  if (newRoom !== oldRoom) {
+    pushHistory();
+    entries.forEach(entry => {
+      if (entry.room === oldRoom) entry.room = newRoom;
+    });
+    if (roomRowCounts[oldRoom] !== undefined) {
+      if (roomRowCounts[newRoom] === undefined) {
+        roomRowCounts[newRoom] = roomRowCounts[oldRoom];
+      }
+      delete roomRowCounts[oldRoom];
+      localStorage.setItem('roomRowCounts', JSON.stringify(roomRowCounts));
+    }
+    saveToStorage();
+    showToast(`Updated Room ${oldRoom} to ${newRoom}`, 'success');
+  }
+  editingRoom = null;
+  render();
+}
+
+function saveCourseMetaEdit(roomName, oldCourse, oldSubject, oldTime, newCourseRaw, newSubjectRaw, newTimeRaw) {
+  const newCourse = newCourseRaw.trim().toUpperCase().replace(/[^A-Z - 0-9-]/g, '');
+  const newSubject = newSubjectRaw.trim().toUpperCase().replace(/[^A-Z - 0-9-]/g, '');
+  const newTime = newTimeRaw.trim().toUpperCase().replace(/[^A-Z - 0-9-:]/g, '');
+  if (!newCourse || !newSubject || !newTime) {
+    alert("Course, Subject, and Time cannot be empty.");
+    return;
+  }
+  if (newCourse !== oldCourse || newSubject !== oldSubject || newTime !== oldTime) {
+    pushHistory();
+    entries.forEach(entry => {
+      if (entry.room === roomName && entry.course === oldCourse && entry.subject === oldSubject) {
+        entry.course = newCourse;
+        entry.subject = newSubject;
+        entry.time = newTime;
+      }
+    });
+    saveToStorage();
+    showToast('Updated Course, Subject & Time', 'success');
+  }
+  editingCourseKey = null;
+  render();
 }
 
 // Render dynamic UI
@@ -805,9 +1023,45 @@ function render() {
     const roomHeader = document.createElement('div');
     roomHeader.className = 'room-header';
     
-    const roomTitle = document.createElement('h3');
-    roomTitle.textContent = `Room No: ${roomName}`;
-    roomHeader.appendChild(roomTitle);
+    const roomTitleGroup = document.createElement('div');
+    roomTitleGroup.className = 'room-title-group';
+    if (editingRoom === roomName) {
+      let roomEditInput;
+      const onSaveRoom = () => saveRoomEdit(roomName, roomEditInput.value);
+      const onCancelRoom = () => { editingRoom = null; render(); };
+      roomEditInput = createMetaInput(roomName, 'ROOM NO', /[^A-Z 0-9-:]/g, onSaveRoom, onCancelRoom);
+      
+      const saveRoomBtn = document.createElement('button');
+      saveRoomBtn.className = 'action-btn save-btn';
+      saveRoomBtn.title = 'Save Room';
+      saveRoomBtn.innerHTML = `<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" width="14" height="14" fill="none" stroke="currentColor" stroke-width="2.5" stroke-linecap="round" stroke-linejoin="round"><polyline points="20 6 9 17 4 12"/></svg>`;
+      saveRoomBtn.addEventListener('click', onSaveRoom);
+
+      const cancelRoomBtn = document.createElement('button');
+      cancelRoomBtn.className = 'action-btn delete-btn';
+      cancelRoomBtn.title = 'Cancel';
+      cancelRoomBtn.innerHTML = `<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" width="14" height="14" fill="none" stroke="currentColor" stroke-width="2.5" stroke-linecap="round" stroke-linejoin="round"><line x1="18" y1="6" x2="6" y2="18"/><line x1="6" y1="6" x2="18" y2="18"/></svg>`;
+      cancelRoomBtn.addEventListener('click', onCancelRoom);
+
+      roomTitleGroup.appendChild(roomEditInput);
+      roomTitleGroup.appendChild(saveRoomBtn);
+      roomTitleGroup.appendChild(cancelRoomBtn);
+      setTimeout(() => roomEditInput.focus(), 0);
+    } else {
+      const roomTitle = document.createElement('h3');
+      roomTitle.textContent = `Room No: ${roomName}`;
+      const editRoomBtn = document.createElement('button');
+      editRoomBtn.className = 'inline-meta-edit-btn';
+      editRoomBtn.title = 'Edit Room Number';
+      editRoomBtn.innerHTML = `<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" width="14" height="14" fill="none" stroke="currentColor" stroke-width="2.5" stroke-linecap="round" stroke-linejoin="round"><path d="M12 20h9"/><path d="M16.5 3.5a2.121 2.121 0 0 1 3 3L7 19l-4 1 1-4L16.5 3.5z"/></svg>`;
+      editRoomBtn.addEventListener('click', () => {
+        editingRoom = roomName;
+        render();
+      });
+      roomTitleGroup.appendChild(roomTitle);
+      roomTitleGroup.appendChild(editRoomBtn);
+    }
+    roomHeader.appendChild(roomTitleGroup);
     
     // Controls for dynamic row count
     const controlsDiv = document.createElement('div');
@@ -825,13 +1079,58 @@ function render() {
     // Course and Subject blocks
     Object.entries(coursesMap).forEach(([courseSubjectKey, studentList]) => {
       const [courseName, subjectName] = courseSubjectKey.split('::');
+      const blockTime = studentList[0] ? (studentList[0].time || '') : '';
+      const fullCourseKey = `${roomName}::${courseName}::${subjectName}`;
       
       const courseBlock = document.createElement('div');
       courseBlock.className = 'course-block';
       
-      const courseTitle = document.createElement('h4');
-      courseTitle.textContent = `Course: ${courseName} | Subject: ${subjectName}`;
-      courseBlock.appendChild(courseTitle);
+      if (editingCourseKey === fullCourseKey) {
+        const editRow = document.createElement('div');
+        editRow.className = 'course-meta-edit-row';
+        let cInput, sInput, tInput;
+        const onSaveCourse = () => saveCourseMetaEdit(roomName, courseName, subjectName, blockTime, cInput.value, sInput.value, tInput.value);
+        const onCancelCourse = () => { editingCourseKey = null; render(); };
+
+        cInput = createMetaInput(courseName, 'COURSE', /[^A-Z - 0-9-]/g, onSaveCourse, onCancelCourse);
+        sInput = createMetaInput(subjectName, 'SUBJECT', /[^A-Z - 0-9-]/g, onSaveCourse, onCancelCourse);
+        tInput = createMetaInput(blockTime, 'TIME', /[^A-Z - 0-9-:]/g, onSaveCourse, onCancelCourse);
+
+        const saveMetaBtn = document.createElement('button');
+        saveMetaBtn.className = 'action-btn save-btn';
+        saveMetaBtn.title = 'Save Course, Subject & Time';
+        saveMetaBtn.innerHTML = `<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" width="14" height="14" fill="none" stroke="currentColor" stroke-width="2.5" stroke-linecap="round" stroke-linejoin="round"><polyline points="20 6 9 17 4 12"/></svg>`;
+        saveMetaBtn.addEventListener('click', onSaveCourse);
+
+        const cancelMetaBtn = document.createElement('button');
+        cancelMetaBtn.className = 'action-btn delete-btn';
+        cancelMetaBtn.title = 'Cancel';
+        cancelMetaBtn.innerHTML = `<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" width="14" height="14" fill="none" stroke="currentColor" stroke-width="2.5" stroke-linecap="round" stroke-linejoin="round"><line x1="18" y1="6" x2="6" y2="18"/><line x1="6" y1="6" x2="18" y2="18"/></svg>`;
+        cancelMetaBtn.addEventListener('click', onCancelCourse);
+
+        editRow.appendChild(cInput);
+        editRow.appendChild(sInput);
+        editRow.appendChild(tInput);
+        editRow.appendChild(saveMetaBtn);
+        editRow.appendChild(cancelMetaBtn);
+        courseBlock.appendChild(editRow);
+        setTimeout(() => cInput.focus(), 0);
+      } else {
+        const courseTitle = document.createElement('h4');
+        const titleSpan = document.createElement('span');
+        titleSpan.textContent = `Course: ${courseName} | Subject: ${subjectName}${blockTime ? ` | Time: ${blockTime}` : ''}`;
+        const editCourseBtn = document.createElement('button');
+        editCourseBtn.className = 'inline-meta-edit-btn';
+        editCourseBtn.title = 'Edit Course, Subject & Time';
+        editCourseBtn.innerHTML = `<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" width="13" height="13" fill="none" stroke="currentColor" stroke-width="2.5" stroke-linecap="round" stroke-linejoin="round"><path d="M12 20h9"/><path d="M16.5 3.5a2.121 2.121 0 0 1 3 3L7 19l-4 1 1-4L16.5 3.5z"/></svg>`;
+        editCourseBtn.addEventListener('click', () => {
+          editingCourseKey = fullCourseKey;
+          render();
+        });
+        courseTitle.appendChild(titleSpan);
+        courseTitle.appendChild(editCourseBtn);
+        courseBlock.appendChild(courseTitle);
+      }
       
       // Excel-like display grid wrapper
       const tableExcel = document.createElement('div');
@@ -978,7 +1277,10 @@ function render() {
       const room = e.target.getAttribute('data-room');
       let val = parseInt(e.target.value, 10);
       if (isNaN(val) || val < 1) val = 10;
-      setRoomRowCount(room, val);
+      if (getRoomRowCount(room) !== val) {
+        pushHistory();
+        setRoomRowCount(room, val);
+      }
       render();
     });
     input.addEventListener('keydown', (e) => {
@@ -1426,9 +1728,17 @@ function buildPDFMarkup() {
   }, {});
   
   const isLandscape = pdfOrientation === 'landscape';
-  const pageWidth = isLandscape ? '297mm' : '210mm';
+  const pageWidthMm = isLandscape ? 297 : 210;
+  const pageWidth = `${pageWidthMm}mm`;
   const pageHeight = isLandscape ? '200mm' : '287mm';
-  const blockSize = isLandscape ? 7 : 5;
+  const defaultBlockSize = isLandscape ? 7 : 5;
+  const PX_PER_MM = 96 / 25.4;
+  const printableWidthPx = Math.max(50, (pageWidthMm - 2 * pdfMarginLR) * PX_PER_MM);
+  const effectiveBlockSize = pdfColsPerPage > 0
+    ? pdfColsPerPage
+    : (pdfColWidth > 0
+      ? Math.max(1, Math.floor(printableWidthPx / pdfColWidth))
+      : defaultBlockSize);
   
   const printArea = document.createElement('div');
   printArea.style.width = pageWidth;
@@ -1464,21 +1774,37 @@ function buildPDFMarkup() {
       }
     });
     
-    // Chunk the room blocks into groups based on orientation limits (7 for landscape, 5 for portrait)
+    // Chunk the room blocks using manual per-page breaks if set, otherwise effectiveBlockSize
+    const customBreaks = Array.isArray(roomPageBreaks[roomName]) ? roomPageBreaks[roomName] : [];
     const pageChunks = [];
-    for (let i = 0; i < roomBlocks.length; i += blockSize) {
-      pageChunks.push(roomBlocks.slice(i, i + blockSize));
+    let blockCursor = 0;
+    let pageCursor = 0;
+    while (blockCursor < roomBlocks.length) {
+      const remaining = roomBlocks.length - blockCursor;
+      const customCount = customBreaks[pageCursor];
+      const take = (customCount && customCount > 0)
+        ? Math.min(customCount, remaining)
+        : Math.min(effectiveBlockSize, remaining);
+      pageChunks.push({
+        blocks: roomBlocks.slice(blockCursor, blockCursor + take),
+        maxColsFromHere: remaining
+      });
+      blockCursor += take;
+      pageCursor++;
     }
     
     // Render a separate A4 page for each chunk
-    pageChunks.forEach((pageChunk, chunkIdx) => {
+    pageChunks.forEach((chunkMeta, chunkIdx) => {
+      const pageChunk = chunkMeta.blocks;
       const pageDiv = document.createElement('div');
       pageDiv.className = 'pdf-page';
       pageDiv.dataset.roomName = roomName;
       pageDiv.dataset.chunkIdx = chunkIdx;
+      pageDiv.dataset.colCount = pageChunk.length;
+      pageDiv.dataset.maxColsFromHere = chunkMeta.maxColsFromHere;
       pageDiv.style.width = pageWidth;
       pageDiv.style.height = pageHeight;
-      pageDiv.style.padding = isLandscape ? '8mm 12mm' : '8mm 8mm';
+      pageDiv.style.padding = `${pdfMarginTB}mm ${pdfMarginLR}mm`;
       pageDiv.style.boxSizing = 'border-box';
       pageDiv.style.backgroundColor = '#ffffff';
       pageDiv.style.color = '#000000';
@@ -1571,8 +1897,10 @@ function buildPDFMarkup() {
       const table = document.createElement('table');
       const pageKey = `${roomName}::${chunkIdx}`;
       const isPageUniform = pageUniformColumns[pageKey] !== undefined ? pageUniformColumns[pageKey] : uniformPdfColumns;
-      if (isPageUniform) {
-        table.style.width = `${(pageChunk.length / blockSize) * 100}%`;
+      if (pdfColWidth > 0) {
+        table.style.width = `${pageChunk.length * pdfColWidth}px`;
+      } else if (isPageUniform) {
+        table.style.width = `${(pageChunk.length / effectiveBlockSize) * 100}%`;
       } else {
         table.style.width = '100%';
       }
@@ -1589,7 +1917,11 @@ function buildPDFMarkup() {
         for (let c = 0; c < 2; c++) {
           const col = document.createElement('col');
           const pct = (c % 2 === 0) ? 0.25 : 0.75;
-          col.style.width = `${(100 / totalPairs) * pct}%`;
+          if (pdfColWidth > 0) {
+            col.style.width = `${Math.round(pdfColWidth * pct)}px`;
+          } else {
+            col.style.width = `${(100 / totalPairs) * pct}%`;
+          }
           colgroup.appendChild(col);
         }
       });
@@ -1674,7 +2006,7 @@ function buildPDFMarkup() {
       // Student Data Rows
       for (let r = 0; r < R; r++) {
         const dataRow = document.createElement('tr');
-        dataRow.style.height = '28px';
+        dataRow.style.height = `${pdfRowHeight}px`;
         
         pageChunk.forEach(block => {
           const student = block.students[r];
@@ -1812,6 +2144,8 @@ function showPDFPreview() {
   pages.forEach(page => {
     const roomName = page.dataset.roomName;
     const chunkIdx = parseInt(page.dataset.chunkIdx, 10);
+    const colCount = parseInt(page.dataset.colCount, 10) || 1;
+    const maxColsFromHere = parseInt(page.dataset.maxColsFromHere, 10) || colCount;
     const pageKey = `${roomName}::${chunkIdx}`;
     
     const sheetWrapper = document.createElement('div');
@@ -1825,6 +2159,47 @@ function showPDFPreview() {
     label.className = 'pdf-page-label';
     label.textContent = `Room ${roomName} - Page ${chunkIdx + 1}`;
     controls.appendChild(label);
+
+    const rightControls = document.createElement('div');
+    rightControls.className = 'pdf-page-controls-right';
+
+    const colCtrl = document.createElement('label');
+    colCtrl.className = 'pdf-page-col-control';
+    colCtrl.title = 'Set how many columns appear on this page (remaining columns move to next page)';
+    colCtrl.innerHTML = '<span>Cols:</span>';
+
+    const colInput = document.createElement('input');
+    colInput.type = 'number';
+    colInput.min = '1';
+    colInput.max = String(maxColsFromHere);
+    colInput.value = String(colCount);
+    colInput.className = 'pdf-page-col-input';
+    colInput.addEventListener('change', (e) => {
+      let val = parseInt(e.target.value, 10);
+      if (isNaN(val) || val < 1) val = 1;
+      if (val > maxColsFromHere) val = maxColsFromHere;
+      if (!Array.isArray(roomPageBreaks[roomName])) {
+        roomPageBreaks[roomName] = [];
+      }
+      roomPageBreaks[roomName][chunkIdx] = val;
+      localStorage.setItem('roomPageBreaks', JSON.stringify(roomPageBreaks));
+      showPDFPreview();
+    });
+    colCtrl.appendChild(colInput);
+    rightControls.appendChild(colCtrl);
+
+    if (Array.isArray(roomPageBreaks[roomName]) && roomPageBreaks[roomName].length > 0) {
+      const resetBtn = document.createElement('button');
+      resetBtn.type = 'button';
+      resetBtn.className = 'pdf-page-reset-btn';
+      resetBtn.textContent = 'Reset Breaks';
+      resetBtn.addEventListener('click', () => {
+        delete roomPageBreaks[roomName];
+        localStorage.setItem('roomPageBreaks', JSON.stringify(roomPageBreaks));
+        showPDFPreview();
+      });
+      rightControls.appendChild(resetBtn);
+    }
     
     const chkLabel = document.createElement('label');
     chkLabel.className = 'pdf-page-chk-label';
@@ -1846,7 +2221,8 @@ function showPDFPreview() {
     
     chkLabel.appendChild(chk);
     chkLabel.appendChild(chkText);
-    controls.appendChild(chkLabel);
+    rightControls.appendChild(chkLabel);
+    controls.appendChild(rightControls);
     sheetWrapper.appendChild(controls);
     
     const wrapper = document.createElement('div');
@@ -2092,6 +2468,7 @@ async function handleExcelImport(e) {
       }
       
       if (window.confirm(`Successfully parsed ${newEntries.length} student entries across ${Object.keys(tempRoomRowCounts).length} rooms. Load this data? (This will replace your current entries)`)) {
+        pushHistory();
         entries = newEntries;
         saveToStorage();
         
@@ -2156,8 +2533,14 @@ function exportJSON() {
     pdfFontSizeHeading,
     pdfFontSizeValue,
     pdfLogoSize,
+    pdfColWidth,
+    pdfRowHeight,
+    pdfMarginTB,
+    pdfMarginLR,
+    pdfColsPerPage,
     pdfHeaderAlign,
     roomRowCounts,
+    roomPageBreaks,
     pageUniformColumns,
     entries
   };
@@ -2194,8 +2577,10 @@ function handleJSONImport(e) {
       
       if (window.confirm(`Successfully read backup file with ${data.entries.length} student entries. Overwrite current workspace?`)) {
         // Apply state
+        pushHistory();
         entries = data.entries || [];
         roomRowCounts = data.roomRowCounts || {};
+        roomPageBreaks = data.roomPageBreaks || {};
         pageUniformColumns = data.pageUniformColumns || {};
         
         univName = data.univName || "UNIVERSITY NAME";
@@ -2210,11 +2595,22 @@ function handleJSONImport(e) {
         pdfFontSizeHeading = parseInt(data.pdfFontSizeHeading, 10) || 16;
         pdfFontSizeValue = parseInt(data.pdfFontSizeValue, 10) || 14;
         pdfLogoSize = parseInt(data.pdfLogoSize, 10) || 72;
+        const impColWidth = parseInt(data.pdfColWidth, 10);
+        pdfColWidth = !isNaN(impColWidth) && impColWidth >= 0 ? impColWidth : 0;
+        const impRowHeight = parseInt(data.pdfRowHeight, 10);
+        pdfRowHeight = !isNaN(impRowHeight) && impRowHeight >= 16 ? impRowHeight : 28;
+        const impMarginTB = parseInt(data.pdfMarginTB, 10);
+        pdfMarginTB = !isNaN(impMarginTB) && impMarginTB >= 0 ? impMarginTB : 8;
+        const impMarginLR = parseInt(data.pdfMarginLR, 10);
+        pdfMarginLR = !isNaN(impMarginLR) && impMarginLR >= 0 ? impMarginLR : 12;
+        const impColsPerPage = parseInt(data.pdfColsPerPage, 10);
+        pdfColsPerPage = !isNaN(impColsPerPage) && impColsPerPage >= 0 ? impColsPerPage : 0;
         pdfHeaderAlign = data.pdfHeaderAlign || "center";
         
         // Persist all to localStorage
         localStorage.setItem('roomEntries', JSON.stringify(entries));
         localStorage.setItem('roomRowCounts', JSON.stringify(roomRowCounts));
+        localStorage.setItem('roomPageBreaks', JSON.stringify(roomPageBreaks));
         localStorage.setItem('pageUniformColumns', JSON.stringify(pageUniformColumns));
         
         localStorage.setItem('univName', univName);
@@ -2229,6 +2625,11 @@ function handleJSONImport(e) {
         localStorage.setItem('pdfFontSizeHeading', pdfFontSizeHeading);
         localStorage.setItem('pdfFontSizeValue', pdfFontSizeValue);
         localStorage.setItem('pdfLogoSize', pdfLogoSize);
+        localStorage.setItem('pdfColWidth', pdfColWidth);
+        localStorage.setItem('pdfRowHeight', pdfRowHeight);
+        localStorage.setItem('pdfMarginTB', pdfMarginTB);
+        localStorage.setItem('pdfMarginLR', pdfMarginLR);
+        localStorage.setItem('pdfColsPerPage', pdfColsPerPage);
         localStorage.setItem('pdfHeaderAlign', pdfHeaderAlign);
         
         // Sync UI input values
@@ -2241,6 +2642,11 @@ function handleJSONImport(e) {
         pdfFontSizeHeadingInput.value = pdfFontSizeHeading;
         pdfFontSizeValueInput.value = pdfFontSizeValue;
         pdfLogoSizeInput.value = pdfLogoSize;
+        pdfColWidthInput.value = pdfColWidth;
+        pdfRowHeightInput.value = pdfRowHeight;
+        pdfMarginTBInput.value = pdfMarginTB;
+        pdfMarginLRInput.value = pdfMarginLR;
+        pdfColsPerPageInput.value = pdfColsPerPage;
         pdfHeaderAlignInput.value = pdfHeaderAlign;
         
         if (pdfOrientation === 'portrait') {

@@ -39,6 +39,12 @@
           </div>
           <h1>ROOM ALLOTMENT</h1>
           <div class="header-actions-group">
+            <button id="undoBtn" class="clear-btn undo-redo-btn" title="Undo (Ctrl+Z)" style="width: 40px; padding: 8px; justify-content: center;" disabled>
+              <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="2.5" stroke-linecap="round" stroke-linejoin="round"><path d="M3 7v6h6"/><path d="M21 17a9 9 0 0 0-9-9 9 9 0 0 0-6 2.3L3 13"/></svg>
+            </button>
+            <button id="redoBtn" class="clear-btn undo-redo-btn" title="Redo (Ctrl+Y)" style="width: 40px; padding: 8px; justify-content: center;" disabled>
+              <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="2.5" stroke-linecap="round" stroke-linejoin="round"><path d="M21 7v6h-6"/><path d="M3 17a9 9 0 0 1 9-9 9 9 0 0 1 6 2.3l3 2.7"/></svg>
+            </button>
             <button id="themeToggleBtn" class="clear-btn theme-toggle-btn" title="Toggle Theme" style="width: 40px; padding: 8px; justify-content: center;">
               <svg id="themeIcon" xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="2.5" stroke-linecap="round" stroke-linejoin="round">
                 <path d="M21 12.79A9 9 0 1 1 11.21 3 7 7 0 0 0 21 12.79z"></path>
@@ -217,6 +223,29 @@
             <input type="number" id="pdfLogoSizeInput" min="30" max="150" value="72" class="preview-number-input">
           </div>
         </div>
+
+        <div class="preview-settings-group font-sizes-group">
+          <div class="font-size-input-wrapper">
+            <label for="pdfColWidthInput" title="0 = Auto fit page width">Col Width (px)</label>
+            <input type="number" id="pdfColWidthInput" min="0" max="400" value="0" placeholder="Auto" title="0 = Auto fit page width" class="preview-number-input">
+          </div>
+          <div class="font-size-input-wrapper">
+            <label for="pdfRowHeightInput">Row Height (px)</label>
+            <input type="number" id="pdfRowHeightInput" min="16" max="80" value="28" class="preview-number-input">
+          </div>
+          <div class="font-size-input-wrapper">
+            <label for="pdfMarginTBInput">Margin T/B (mm)</label>
+            <input type="number" id="pdfMarginTBInput" min="0" max="40" value="8" class="preview-number-input">
+          </div>
+          <div class="font-size-input-wrapper">
+            <label for="pdfMarginLRInput">Margin L/R (mm)</label>
+            <input type="number" id="pdfMarginLRInput" min="0" max="40" value="12" class="preview-number-input">
+          </div>
+          <div class="font-size-input-wrapper">
+            <label for="pdfColsPerPageInput" title="0 = Auto">Cols / Page</label>
+            <input type="number" id="pdfColsPerPageInput" min="0" max="20" value="0" placeholder="Auto" title="0 = Auto" class="preview-number-input">
+          </div>
+        </div>
         
         <div class="preview-settings-group checkboxes-group">
           <label class="preview-checkbox-label">
@@ -227,10 +256,9 @@
             <input type="checkbox" id="repeatHeaderInput">
             <span>Repeat Header</span>
           </label>
-        </div>
+        </div> 
       </div>
-      <div id="previewBody" class="modal-body pdf-preview-body">
-        <!-- Rendered PDF pages will go here -->
+      <div id="previewBody" class="modal-body pdf-preview-body"> 
       </div>
     </div>
   </div>
